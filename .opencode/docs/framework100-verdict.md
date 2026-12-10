@@ -81,3 +81,29 @@ be exactly the slop R02 forbids.
   and context update are not proven complete.
 - S6.3 [x]: this verdict written — lab implementation PASS-WITH-EXCEPTION,
   prod certification gates 1-7 explicitly listed above.
+
+## Addendum 2026-12-10 — M6 close-out (ASCII cleared, soak 100k complete)
+
+Supersedes the PASS-WITH-EXCEPTION and S6.2-open notes above for lab scope only.
+
+- **ASCII exception CLEARED**: `agent/tier3_cognitive_core.py` now 0 non-ASCII
+  bytes (was 79 pre-existing bytes >127); the gate ASCII scope now includes
+  `tier3_cognitive_core.py` (`scripts/verify-pou-gate.py` ascii_scan extras:
+  `tier3_conduct.py`, `tier3_cognitive_core.py`). Gate run 15/15 PASS, exit 0
+  (commander + reviewer).
+- **Soak 100k evidence**: db
+  `C:\Users\sulis\AppData\Local\Temp\opencode\pou-soak-100k.db`, verified
+  2026-12-10 by independent sqlite read-only (`mode=ro`) re-check (not the
+  lost tracker stdout): `pou_ledger` COUNT = 100000, `id` DISTINCT = 100000
+  (min/max id 1/100000; no `turn_id` column in schema, `session_key` DISTINCT
+  = 20), `PRAGMA integrity_check` = ok. Background tracker timed out at 20m so
+  script stdout/exit code were lost; rows are exact per this re-check.
+- **Final IMPLEMENTATION verdict (lab): PASS.** All mission-scoped lab gates
+  green including the previously excepted ASCII gate and the completed 100k
+  lab soak; collect-errors fixed; gate 15/15 PASS exit 0.
+- **CERTIFICATION (prod): still OPEN — list unchanged.** Gates 1-7 above
+  remain open unchanged (30-90d real ledger on VPS/external host, prod
+  calibration, real-home full-access green, external audit, prod
+  observability wiring, prod-quality semantic recall). The completed soak is
+  lab synthetic load, not prod traffic; no 95+/100 prod claim follows from it.
+  D1 lab score in SCOREBOARD stays conservative at 70 per P99.
