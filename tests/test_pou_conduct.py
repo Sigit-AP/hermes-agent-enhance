@@ -125,5 +125,66 @@ class TestConductGate(unittest.TestCase):
         self.assertEqual(shim.conduct_gate(1)["clarify_first"], True)
 
 
+class TestBadTypeCoercion(unittest.TestCase):
+    def test_posture_for_bad_level_types_fall_back_junior(self):
+        for bad in (None, "bad", [], {}, object()):
+            self.assertEqual(posture_for(bad, None), "junior")
+
+    def test_posture_for_bad_hci_types_no_cautious_suffix(self):
+        for bad in ("bad", [], {}, object()):
+            self.assertEqual(posture_for(3, bad), "senior")
+            self.assertEqual(posture_for(2, bad), "associate")
+
+    def test_clarify_bad_hci_and_complexity_types(self):
+        # Bad hci must not clarify a senior routine turn.
+        self.assertFalse(should_clarify_first(3, "bad", 0.1))
+        self.assertFalse(should_clarify_first(3, [], 0.1))
+        # Bad complexity coerces to 0.0, so associate routine stays direct.
+        self.assertFalse(should_clarify_first(2, 0.95, "bad"))
+        self.assertFalse(should_clarify_first(2, 0.95, None))
+        self.assertFalse(should_clarify_first(2, 0.95, []))
+        # Senior + high-but-valid complexity still does not clarify (<3 gate).
+        self.assertFalse(should_clarify_first(3, "bad", 0.95))
+
+    def test_block_bad_corrections_and_negative_clamp(self):
+        for bad in (None, "bad", []):
+            block = conduct_posture_block(2, 0.95, bad)
+            self.assertNotIn("correction", block.lower())
+            self.assertLessEqual(len(block), 600)
+        block = conduct_posture_block(2, 0.95, -5)
+        self.assertNotIn("correction", block.lower())
+
+    def test_block_bad_hci_and_level_render_fallbacks(self):
+        block = conduct_posture_block(2, "bad", 0)
+        self.assertIn("HCI n/a", block)
+        self.assertNotIn("+cautious", block)
+        block = conduct_posture_block(None, 0.95, 0)
+        self.assertIn("Level 1", block)
+        self.assertIn("junior", block)
+        block = conduct_posture_block([], [], "x")
+        self.assertIn("Level 1", block)
+        self.assertIn("HCI n/a", block)
+
+    def test_block_truncates_oversized_corrections(self):
+        block = conduct_posture_block(2, 0.95, 10 ** 650)
+        self.assertEqual(len(block), 600)
+        self.assertTrue(block.startswith("[Posture:"))
+
+    def test_conduct_gate_bad_types_coerced(self):
+        for bad_level in (None, "bad", []):
+            gate = conduct_gate(bad_level, 0.95, 0.1)
+            self.assertEqual(gate["level"], 1)
+            self.assertEqual(gate["posture"], "junior")
+            self.assertTrue(gate["clarify_first"])
+        gate = conduct_gate(3, "bad", "bad")
+        self.assertIsNone(gate["hci"])
+        self.assertEqual(gate["risk_class"], 0.0)
+        self.assertFalse(gate["clarify_first"])
+        gate = conduct_gate(2, [], None)
+        self.assertIsNone(gate["hci"])
+        self.assertEqual(gate["risk_class"], 0.0)
+        self.assertFalse(gate["clarify_first"])
+
+
 if __name__ == "__main__":
     unittest.main()

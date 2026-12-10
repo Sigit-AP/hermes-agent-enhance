@@ -6,7 +6,10 @@ Runs, sequentially, with a clear PASS/FAIL summary and aggregate exit:
   2. unittest suites for the PoU surface (each as a subprocess with a
      per-suite timeout; test_hermes_audit only when present).
   3. ASCII scan of agent/pou_*.py + agent/tier3_conduct.py.
-  4. Optional (--collect): pytest --collect-only over the suite files.
+  4. Coverage of the pou_* modules over the fast PoU suites
+     (skipped with --no-cov); PASS iff the suites pass and TOTAL
+     coverage >= COVERAGE_THRESHOLD percent.
+  5. Optional (--collect): pytest --collect-only over the suite files.
 
 Exit codes: 0 = every step passes, 1 = any step fails.
 --json prints only the machine-readable summary to stdout.
@@ -42,6 +45,25 @@ SUITES = [
 OPTIONAL_SUITES = {"test_hermes_audit"}
 SUITE_TIMEOUTS = {"test_pou_antigaming": 900}
 DEFAULT_SUITE_TIMEOUT = 600
+
+# Coverage step (after ascii_scan): fast subset re-run under coverage.
+# The full gate already runs every suite above; this subset is the
+# measured pou-module surface and completes in a few seconds.
+COVERAGE_SOURCE = (
+    "agent.pou_understanding,agent.pou_conduct,agent.pou_calibration,"
+    "agent.pou_episodic,agent.pou_mastery,agent.pou_ops,agent.tier3_conduct"
+)
+COVERAGE_SUITES = [
+    "test_pou_understanding",
+    "test_pou_conduct",
+    "test_pou_calibration",
+    "test_pou_episodic",
+    "test_pou_mastery",
+    "test_pou_ops",
+    "test_living_algorithm",
+]
+COVERAGE_THRESHOLD = 90.0
+COVERAGE_TIMEOUT = 300
 
 
 def _env() -> dict:
@@ -83,7 +105,58 @@ def _step(name, passed, detail, duration=None, returncode=None):
     }
 
 
-def run_gate(suite_timeout: int, collect: bool) -> list[dict]:
+def _coverage_step() -> dict:
+    """Run the fast PoU suites under coverage; PASS iff suites pass
+    and TOTAL percent_covered >= COVERAGE_THRESHOLD."""
+    start = time.monotonic()
+    rc, _dur, out = _run(
+        [sys.executable, "-m", "coverage", "run",
+         "--source=" + COVERAGE_SOURCE,
+         "-m", "unittest"] + ["tests." + s for s in COVERAGE_SUITES],
+        timeout=COVERAGE_TIMEOUT,
+    )
+    if rc != 0:
+        return _step(
+            "coverage:pou_modules", False,
+            "coverage run failed: " + (_tail(out) or "suite failed"),
+            duration=round(time.monotonic() - start, 1), returncode=rc,
+        )
+    json_path = ROOT / ".pou-coverage.json"
+    try:
+        rc2, _dur2, out2 = _run(
+            [sys.executable, "-m", "coverage", "json", "-o", str(json_path)],
+            timeout=120,
+        )
+        if rc2 != 0:
+            return _step(
+                "coverage:pou_modules", False,
+                "coverage json failed: " + (_tail(out2) or "no report"),
+                duration=round(time.monotonic() - start, 1), returncode=rc2,
+            )
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+        pct = float(data["totals"]["percent_covered"])
+    except Exception as exc:
+        return _step(
+            "coverage:pou_modules", False,
+            "coverage report unreadable: %s" % exc,
+            duration=round(time.monotonic() - start, 1), returncode=rc,
+        )
+    finally:
+        try:
+            json_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+    passed = pct >= COVERAGE_THRESHOLD
+    return _step(
+        "coverage:pou_modules", passed,
+        ("OK: TOTAL coverage %.2f%% >= %.0f%% (suites pass)" % (pct, COVERAGE_THRESHOLD))
+        if passed else
+        ("FAIL: TOTAL coverage %.2f%% < %.0f%% (suites pass)" % (pct, COVERAGE_THRESHOLD)),
+        duration=round(time.monotonic() - start, 1), returncode=rc,
+    )
+
+
+def run_gate(suite_timeout: int, collect: bool, no_cov: bool = False) -> list[dict]:
     steps: list[dict] = []
 
     # 1. py_compile over pou modules.
@@ -151,7 +224,11 @@ def run_gate(suite_timeout: int, collect: bool) -> list[dict]:
         else "; ".join(offenders[:10]),
     ))
 
-    # 4. Optional pytest collect-only.
+    # 4. Coverage of pou_* modules over the fast suites (unless --no-cov).
+    if not no_cov:
+        steps.append(_coverage_step())
+
+    # 5. Optional pytest collect-only.
     if collect:
         files = [str(ROOT / "tests" / (s + ".py")) for s in SUITES
                  if (ROOT / "tests" / (s + ".py")).exists()]
@@ -174,11 +251,14 @@ def main(argv=None) -> int:
                     help="machine-readable JSON summary only")
     ap.add_argument("--collect", action="store_true",
                     help="also run pytest --collect-only over the suite files")
+    ap.add_argument("--no-cov", action="store_true",
+                    help="skip the pou coverage step (for slow envs)")
     ap.add_argument("--timeout", type=int, default=DEFAULT_SUITE_TIMEOUT,
                     help="per-suite timeout seconds (default: %(default)s)")
     args = ap.parse_args(argv)
 
-    steps = run_gate(max(1, int(args.timeout)), bool(args.collect))
+    steps = run_gate(max(1, int(args.timeout)), bool(args.collect),
+                     bool(args.no_cov))
     passed = all(s["pass"] for s in steps) if steps else False
     n_pass = sum(1 for s in steps if s["pass"])
 

@@ -107,3 +107,8 @@ Supersedes the PASS-WITH-EXCEPTION and S6.2-open notes above for lab scope only.
   observability wiring, prod-quality semantic recall). The completed soak is
   lab synthetic load, not prod traffic; no 95+/100 prod claim follows from it.
   D1 lab score in SCOREBOARD stays conservative at 70 per P99.
+
+## Addendum 2026-12-10 (continuation): coverage + fullaccess real-home
+- Coverage pou modules: 81% -> 94.55% (39 new branch/boundary tests, no pragma games; remaining misses documented unreachable defensive branches). Gate now enforces >=90 (step coverage:pou_modules, --no-cov to skip).
+- Real-home FullAccess: approvals.mode="off" installed in %LOCALAPPDATA%\hermes\config.yaml (backup config.yaml.bak-framework100-20261210); `scripts/verify-fullaccess.py --json` pass=true EXIT=0. Live-model benign/dangerous check requires a fresh hermes session (prompt cache) - user step, recorded in .opencode/todo-fullaccess.md.
+- GitHub push: origin/main = de75748 confirmed (ahead 0). CERTIFICATION (prod) gates reduced only by the fullaccess item; 30-90d prod proof / calibration / external audit remain OPEN.

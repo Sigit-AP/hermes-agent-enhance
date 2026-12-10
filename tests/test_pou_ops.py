@@ -144,5 +144,67 @@ class TestPouOps(unittest.TestCase):
         self.assertEqual(snapshot(), before)
 
 
+class TestPouOpsDefensiveBranches(unittest.TestCase):
+    def _new_db(self, name="cog.db"):
+        tmp = tempfile.mkdtemp(prefix="pou_ops_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(gc.collect)
+        return Path(tmp) / name
+
+    def test_bad_threshold_types_fall_back_to_defaults(self):
+        for bad in ("bad", None, [], {}):
+            rep = ops_check(None, silence_threshold_days=bad)
+            self.assertEqual(rep["silence_threshold_days"], SILENCE_ALERT_DAYS)
+            rep = ops_check(None, db_size_threshold_bytes=bad)
+            self.assertEqual(rep["db_size_threshold_bytes"], DB_SIZE_ALERT_BYTES)
+
+    def test_bad_silence_threshold_still_alerts_at_default(self):
+        db = self._new_db()
+        CognitivePoULedger(db)
+        now = 1_700_000_000.0
+        _insert_row(db, now - 8 * 86400.0)
+        rep = ops_check(db, now=now, silence_threshold_days="bad")
+        self.assertTrue(any("silence" in a for a in rep["alerts"]), rep["alerts"])
+
+    def test_directory_db_path_is_unreadable_not_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rep = ops_check(tmp)
+        self.assertEqual(rep["turns"], 0)
+        self.assertEqual(rep["write_success_rate"], 0.0)
+        self.assertTrue(
+            any("unreadable" in a for a in rep["alerts"]), rep["alerts"]
+        )
+
+    def test_wrong_schema_ledger_counts_zero_turns(self):
+        db = self._new_db("wrong.db")
+        with sqlite3.connect(str(db), timeout=30.0) as conn:
+            conn.execute("CREATE TABLE pou_ledger (id INTEGER PRIMARY KEY)")
+            conn.commit()
+        gc.collect()
+        rep = ops_check(db)
+        self.assertEqual(rep["turns"], 0)
+        self.assertIsNone(rep["last_timestamp"])
+        self.assertIsNone(rep["ledger_silence_days"])
+        self.assertEqual(rep["alerts"], [])
+
+    def test_exact_threshold_boundaries_do_not_alert(self):
+        db = self._new_db()
+        CognitivePoULedger(db)
+        now = 1_700_000_000.0
+        _insert_row(db, now - 7 * 86400.0)  # silence exactly 7.0d, not > 7.0
+        size = db.stat().st_size
+        rep = ops_check(db, now=now, db_size_threshold_bytes=size)
+        self.assertAlmostEqual(rep["ledger_silence_days"], 7.0, places=6)
+        self.assertEqual(rep["alerts"], [])
+        # One second past the silence threshold fires the alert.
+        rep = ops_check(db, now=now + 1.0)
+        self.assertTrue(any("silence" in a for a in rep["alerts"]), rep["alerts"])
+
+    def test_empty_string_db_path_is_unreadable(self):
+        rep = ops_check("")
+        self.assertEqual(rep["turns"], 0)
+        self.assertTrue(rep["alerts"])
+
+
 if __name__ == "__main__":
     unittest.main()

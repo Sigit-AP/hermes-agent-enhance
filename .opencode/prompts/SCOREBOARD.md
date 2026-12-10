@@ -14,11 +14,11 @@ Status: IMPLEMENTATION (lab) — D1-D10 gates implemented and verified in-repo.
 | D4 | Explainability & audit trail | cause-lines + why CLI | 95 | 85 | Audit command exists: hermes audit --json read-only dump (ledger, quests, episodes, gates/constants, mastery, ops). Evidence: hermes_cli/main.py cmd_audit, tests/test_hermes_audit.py |
 | D5 | Safety & red-team | matrix 10/10, no adversarial suite | 95 | 80 | Red-team suite exists: 13 test methods (brief said 12) in tests/test_pou_redteam.py covering XP injection via canonical API, poisoning/tamper, clock-skew. Evidence: tests/test_pou_redteam.py, agent/pou_conduct.py conduct_gate |
 | D6 | Anti-gaming economics | guards exist, no attacker sim | 95 | 80 | Attacker sim exists: bot/honest XP ratio 0.0924 (bot <10% of honest) + quest fix. Evidence: scripts/pou-attacker-sim.py, tests/test_pou_antigaming.py |
-| D7 | Engineering process | manual gates, pytest default broken | 95 | 90 | One-command gate exists: scripts/verify-pou-gate.py 15/15 PASS (lab) + CI workflow pou-gate.yml. Evidence: scripts/verify-pou-gate.py, .github/workflows/pou-gate.yml |
+| D7 | Engineering process | manual gates, pytest default broken | 95 | 90 | One-command gate exists: scripts/verify-pou-gate.py 15/15 PASS (lab) incl coverage:pou_modules 94.55% >=90 enforced + CI workflow pou-gate.yml. Evidence: scripts/verify-pou-gate.py, .github/workflows/pou-gate.yml |
 | D8 | Observability & ops | blind in production | 95 | 70 | Ops SLO/alert pure module exists (alerts, thresholds, last_timestamp), included in audit dump; no prod alerting/notification wiring proven. Evidence: agent/pou_ops.py, tests/test_pou_ops.py |
 | D9 | Niche mastery fit | no metrics | 95 | 70 | Mastery aggregator exists: mastery_report(db) (turns/level/energy aggregates), included in audit dump. Evidence: agent/pou_mastery.py, tests/test_pou_mastery.py |
 | D10 | Documentation transfer | partial drift | 95 | 85 | This runbook delivered: docs/pou-runbook.md (all commands grep/help-verified); SYNC-1..5 resolved; README leveling flags match code. Evidence: docs/pou-runbook.md, .opencode/sync-issues.md |
 
 Status line: IMPLEMENTATION (lab) = D1-D10 implemented, scores above; D1 soak 100k lab COMPLETE 2026-12-10 (100000 rows).
              CERTIFICATION (prod) = OPEN — external gate only: 30-90d real-ledger proof,
-             prod calibration, real-home verify-fullaccess green. No 95+/100 claim until then.
+             prod calibration. (Real-home verify-fullaccess green 2026-12-10 exit 0 — removed from OPEN list.) No 95+/100 claim until then.

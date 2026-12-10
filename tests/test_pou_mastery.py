@@ -189,5 +189,74 @@ class TestPouMastery(unittest.TestCase):
         self.assertEqual(snapshot(), before)
 
 
+class TestPouMasteryDefensiveBranches(unittest.TestCase):
+    def _new_db(self, name="cog.db"):
+        tmp = tempfile.mkdtemp(prefix="pou_mastery_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(gc.collect)
+        return Path(tmp) / name
+
+    def _insert(self, db, lvl, hci, cause):
+        with sqlite3.connect(str(db), timeout=30.0) as conn:
+            conn.execute(
+                "INSERT INTO pou_ledger (timestamp, session_key, complexity,"
+                " comprehension, soul_assimilation, precision, satisfaction,"
+                " energy_delta, cumulative_energy, current_level,"
+                " state_hash, cause, hci)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (1700000000.0, "s", 0.3, 0.5, 0.5, 0.5, 0.0,
+                 10.0, 100.0, lvl, "tier3-verified", cause, hci),
+            )
+            conn.commit()
+
+    def test_missing_ledger_table_returns_empty(self):
+        db = self._new_db("bare.db")
+        with sqlite3.connect(str(db), timeout=30.0) as conn:
+            conn.execute("CREATE TABLE other (id INTEGER PRIMARY KEY)")
+            conn.commit()
+        rep = mastery_report(db)
+        self.assertEqual(rep["turns"], 0)
+        self.assertEqual(rep["by_level"], {})
+
+    def test_wrong_schema_ledger_returns_empty(self):
+        db = self._new_db("wrong.db")
+        with sqlite3.connect(str(db), timeout=30.0) as conn:
+            conn.execute("CREATE TABLE pou_ledger (id INTEGER PRIMARY KEY)")
+            conn.commit()
+        rep = mastery_report(db)
+        self.assertEqual(rep["turns"], 0)
+        self.assertEqual(rep["corrections"], 0)
+
+    def test_corrupt_db_file_returns_empty(self):
+        db = self._new_db("corrupt.db")
+        db.write_bytes(b"this is not a sqlite database at all")
+        rep = mastery_report(db)
+        self.assertEqual(rep["turns"], 0)
+        self.assertEqual(rep["recall_hits"], 0)
+
+    def test_bad_typed_cells_and_empty_causes(self):
+        db = self._new_db()
+        CognitivePoULedger(db)  # schema only
+        # Bad level -> 1, bad hci skipped, empty cause parses to zeros.
+        self._insert(db, "bad-level", "bad-hci", "")
+        # None cause likewise; valid hci at level 2.
+        self._insert(db, 2, 0.8, None)
+        # Real markers at level 2: corr3, 1 of 2 tools ok -> 1 error.
+        self._insert(db, 2, None, "auto-turn: 1/2 tools ok (corr3/retry0)")
+        rep = mastery_report(db)
+        self.assertEqual(rep["turns"], 3)
+        self.assertEqual(rep["corrections"], 3)
+        self.assertEqual(rep["tool_errors"], 1)
+        self.assertEqual(rep["tool_calls_total"], 2)
+        self.assertEqual(rep["tool_turns"], 1)
+        self.assertEqual(rep["hci_turns"], 1)
+        self.assertAlmostEqual(rep["hci_mean"], 0.8, places=12)
+        self.assertEqual(rep["by_level"][1]["turns"], 1)
+        self.assertEqual(rep["by_level"][1]["corrections"], 0)
+        self.assertEqual(rep["by_level"][2]["turns"], 2)
+        self.assertEqual(rep["by_level"][2]["corrections"], 3)
+        self.assertEqual(rep["by_level"][2]["tool_errors"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

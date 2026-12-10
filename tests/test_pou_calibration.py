@@ -321,5 +321,91 @@ class TestPouCalibrationSimulation(unittest.TestCase):
         self.assertEqual(HONEST_PROFILE["task_complexity"], 0.8)
 
 
+class TestPouCalibrationDefensiveBranches(unittest.TestCase):
+    def _new_db(self, name="cog.db"):
+        tmp = tempfile.mkdtemp(prefix="pou_cal_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(gc.collect)
+        return Path(tmp) / name
+
+    def _insert(self, db, ts, delta, lvl, hci, cause):
+        with sqlite3.connect(str(db), timeout=30.0) as conn:
+            conn.execute(
+                "INSERT INTO pou_ledger (timestamp, session_key, complexity,"
+                " comprehension, soul_assimilation, precision, satisfaction,"
+                " energy_delta, cumulative_energy, current_level,"
+                " state_hash, cause, hci)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (ts, "s", 0.5, 0.5, 0.5, 0.5, 0.0, delta, 100.0, lvl,
+                 "tier3-verified", cause, hci),
+            )
+            conn.commit()
+
+    def test_none_db_path_returns_empty_report(self):
+        rep = calibration_report(None)
+        self.assertEqual(rep, {"turns": 0, "recommendations": []})
+
+    def test_corrupt_db_file_returns_empty_report(self):
+        db = self._new_db("corrupt.db")
+        db.write_bytes(b"this is not a sqlite database at all")
+        rep = calibration_report(db)
+        self.assertEqual(rep["turns"], 0)
+        self.assertEqual(rep["recommendations"], [])
+
+    def test_wrong_schema_ledger_returns_empty_report(self):
+        db = self._new_db("wrong.db")
+        with sqlite3.connect(str(db), timeout=30.0) as conn:
+            conn.execute("CREATE TABLE pou_ledger (id INTEGER PRIMARY KEY)")
+            conn.commit()
+        rep = calibration_report(db)
+        self.assertEqual(rep["turns"], 0)
+        self.assertEqual(rep["recommendations"], [])
+
+    def test_bad_typed_cells_coerce_and_skip(self):
+        db = self._new_db()
+        CognitivePoULedger(db)  # schema only
+        # Non-numeric text stored verbatim in loosely-typed columns.
+        self._insert(db, "bad-ts", "bad-delta", "bad-level", "bad-hci", None)
+        self._insert(db, 1700000000.0, 10.0, 2, 0.5, "run ok")
+        self._insert(db, None, "bad-delta", "bad-level", None, "")
+        rep = calibration_report(db)
+        self.assertEqual(rep["turns"], 3)
+        # Both bad levels fall back to 1; good row stays level 2.
+        self.assertEqual(rep["level_histogram"], {1: 2, 2: 1})
+        # Bad deltas count as 0.0: (0 + 10 + 0) / 3.
+        self.assertAlmostEqual(rep["mean_delta"], 10.0 / 3.0, places=12)
+        # Only the one parseable hci counts; bad/None are skipped.
+        self.assertAlmostEqual(rep["mean_hci"], 0.5, places=12)
+        # Only one parseable timestamp: no span.
+        self.assertEqual(rep["days_span"], 0.0)
+
+    def test_simulate_profile_override_partial(self):
+        sim = simulate_turns_to_promotion(
+            0.0, 1, profile={"task_complexity": 0.5}
+        )
+        self.assertEqual(sim["profile"]["task_complexity"], 0.5)
+        # Untouched honest defaults remain.
+        self.assertEqual(sim["profile"]["master_comprehension"], 0.95)
+        expected = CognitivePoULedger.calculate_energy_delta(
+            PoUInteractionMetrics(
+                task_complexity=0.5, master_comprehension=0.95,
+                soul_assimilation=0.9, execution_precision=1.0,
+                master_satisfaction=0.8,
+            ),
+            1,
+        )
+        self.assertAlmostEqual(sim["per_turn_delta"], float(expected), places=9)
+
+    def test_farming_zero_and_negative_rates(self):
+        for bot, honest in ((0, 0), (-5, -1)):
+            farm = farming_profitability(
+                bot_turns_per_hour=bot, honest_turns_per_hour=honest
+            )
+            self.assertEqual(farm["bot_xp_per_hour"], 0.0)
+            self.assertEqual(farm["honest_xp_per_hour"], 0.0)
+            self.assertIsNone(farm["bot_over_honest_ratio"])
+            self.assertFalse(farm["bot_profitable"])
+
+
 if __name__ == "__main__":
     unittest.main()
