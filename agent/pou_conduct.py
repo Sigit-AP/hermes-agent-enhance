@@ -1,4 +1,4 @@
-"""PoU conduct posture block — pure, enforced-but-safe prompt posture.
+"""PoU conduct posture block -- pure, enforced-but-safe prompt posture.
 
 Pure functions only: no I/O, no DB, no imports beyond stdlib types.
 All strings ASCII-only (Windows cp1252 console safety).
@@ -8,6 +8,13 @@ Safety: this module only appends caution; it never weakens approvals/denials.
 from __future__ import annotations
 
 from typing import Optional
+
+__all__ = [
+    "posture_for",
+    "should_clarify_first",
+    "conduct_posture_block",
+    "conduct_gate",
+]
 
 
 def _base_posture(level: int) -> str:
@@ -93,3 +100,35 @@ def conduct_posture_block(level: int, hci: Optional[float], recent_corrections: 
     if len(block) > 600:
         block = block[:600]
     return block
+
+
+def conduct_gate(level, hci=None, risk_class=0.0) -> dict:
+    """Spec-name gate API: ``conduct_gate(level, hci, risk_class)``.
+
+    ``risk_class`` is a float mapped onto the ``task_complexity``
+    semantics of :func:`should_clarify_first` (higher = riskier /
+    more complex). Returns a dict with at least ``posture``,
+    ``clarify_first``, ``level``, ``hci`` and ``risk_class`` keys,
+    plus ``block_text`` (the ASCII posture block) per the
+    living-algorithm-v2 architecture spec. Pure: no I/O.
+    """
+    try:
+        lvl = int(level)
+    except (TypeError, ValueError):
+        lvl = 1
+    try:
+        hci_val = float(hci) if hci is not None else None
+    except (TypeError, ValueError):
+        hci_val = None
+    try:
+        risk_val = float(risk_class)
+    except (TypeError, ValueError):
+        risk_val = 0.0
+    return {
+        "posture": posture_for(lvl, hci_val),
+        "block_text": conduct_posture_block(lvl, hci_val, 0),
+        "clarify_first": should_clarify_first(lvl, hci_val, risk_val),
+        "level": lvl,
+        "hci": hci_val,
+        "risk_class": risk_val,
+    }

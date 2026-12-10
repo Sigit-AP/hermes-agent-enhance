@@ -3,7 +3,7 @@
 Pure reader over the ``pou_ledger`` table owned by
 :mod:`agent.tier3_cognitive_core`. This module NEVER writes to the
 database (opens SQLite in read-only URI mode + ``PRAGMA query_only``)
-and NEVER mutates constants — it only snapshots them into the
+and NEVER mutates constants -- it only snapshots them into the
 recommendations for human review.
 
 All recommendation strings are ASCII-only (Windows cp1252 consoles).
@@ -190,4 +190,184 @@ def calibration_report(db_path: Optional[Path] = None) -> Dict[str, Any]:
         "days_span": days_span,
         "constants": _constants_dict(),
         "recommendations": recommendations,
+    }
+
+
+# --- D2 lab simulation helpers (pure; no DB, no constant mutation) ---
+# Honest profile mirrors the strong-turn fixture used by the existing
+# calibration tests. Bot profile mirrors record_turn_event's neutral
+# auto-turn: complexity capped at AUTO_TURN_MAX_COMPLEXITY, neutral
+# comprehension/satisfaction, precision 0.6 (its no-tools default).
+
+HONEST_PROFILE: Dict[str, float] = {
+    "task_complexity": 0.8,
+    "master_comprehension": 0.95,
+    "soul_assimilation": 0.9,
+    "execution_precision": 1.0,
+    "master_satisfaction": 0.8,
+}
+BOT_PROFILE: Dict[str, float] = {
+    "task_complexity": float(AUTO_TURN_MAX_COMPLEXITY),
+    "master_comprehension": 0.7,
+    "soul_assimilation": 0.5,
+    "execution_precision": 0.6,
+    "master_satisfaction": 0.0,
+}
+
+
+def _sim_delta(profile: Dict[str, float], level: int) -> float:
+    """Energy delta for one profile turn via the real tier3 formula."""
+    from agent.tier3_cognitive_core import (
+        CognitivePoULedger,
+        PoUInteractionMetrics,
+    )
+
+    metrics = PoUInteractionMetrics(
+        task_complexity=float(profile["task_complexity"]),
+        master_comprehension=float(profile["master_comprehension"]),
+        soul_assimilation=float(profile["soul_assimilation"]),
+        execution_precision=float(profile["execution_precision"]),
+        master_satisfaction=float(profile["master_satisfaction"]),
+    )
+    return float(CognitivePoULedger.calculate_energy_delta(metrics, int(level)))
+
+
+def _sim_target(level: int) -> float:
+    from agent.tier3_cognitive_core import CognitivePoULedger
+
+    return float(CognitivePoULedger.difficulty_target(int(level) + 1))
+
+
+def simulate_turns_to_promotion(
+    current_energy: float = 0.0,
+    current_level: int = 1,
+    *,
+    per_turn_delta: Optional[float] = None,
+    profile: Optional[Dict[str, float]] = None,
+    max_turns: int = 100000,
+) -> Dict[str, Any]:
+    """Estimate turns to the NEXT level's energy target (energy gate only).
+
+    Pure helper from live constants/formula -- no DB access. The
+    per-turn delta comes from
+    ``CognitivePoULedger.calculate_energy_delta`` at the current level
+    (``profile`` defaults to :data:`HONEST_PROFILE`) unless
+    ``per_turn_delta`` is given explicitly.
+
+    Honesty bound: promotion also requires HCI >= 0.98, no fatal
+    dissonance, and ``turns_total >= MIN_TURNS_FOR_PROMOTION`` (see
+    ``promotion_gates``). HCI depends on rolling history and is NOT
+    simulated here, so the result is a lower bound on turns to
+    promotion, labeled ``energy_gate_only``.
+    """
+    lvl = max(1, int(current_level))
+    energy = float(current_energy)
+    target = _sim_target(lvl)
+    if per_turn_delta is None:
+        prof = dict(HONEST_PROFILE)
+        if profile:
+            prof.update({k: float(v) for k, v in profile.items()})
+        delta = _sim_delta(prof, lvl)
+    else:
+        prof = dict(profile) if profile else {}
+        delta = float(per_turn_delta)
+    cap = max(0, int(max_turns))
+    remaining = max(0.0, target - energy)
+    if delta <= 0:
+        turns_energy: Optional[int] = None
+        reachable = False
+    else:
+        turns_energy = int(math.ceil(remaining / delta)) if remaining > 0 else 0
+        reachable = turns_energy <= cap
+    min_history = int(MIN_TURNS_FOR_PROMOTION)
+    return {
+        "current_energy": energy,
+        "current_level": lvl,
+        "energy_target_next_level": target,
+        "energy_remaining": remaining,
+        "per_turn_delta": delta,
+        "turns_to_energy_target": turns_energy,
+        "reachable_within_max_turns": reachable,
+        "max_turns": cap,
+        "min_turns_for_promotion_history_gate": min_history,
+        "turns_lower_bound_with_history_gate": (
+            max(turns_energy, min_history) if turns_energy is not None else None
+        ),
+        "energy_gate_only": True,
+        "note": (
+            "lower bound: HCI>=0.98 gate and fatal-dissonance gate not "
+            "simulated (HCI needs rolling history)"
+        ),
+        "profile": prof,
+    }
+
+
+def farming_profitability(
+    bot_turns_per_hour: int = 60,
+    honest_turns_per_hour: int = 20,
+    *,
+    level: int = 1,
+) -> Dict[str, Any]:
+    """Bot-vs-honest XP/hour from live constants (D2 farming proof).
+
+    Bot assumes every turn is a trivial auto-turn (BOT_PROFILE) fired
+    ``bot_turns_per_hour`` times inside one
+    ``FARMING_WINDOW_SECONDS`` window: the first
+    ``FARMING_TRIVIAL_COUNT`` gains are full-rate, later gains in the
+    window are multiplied by ``FARMING_GAIN_FACTOR`` (mirrors the
+    guard in ``CognitivePoULedger.record_turn``). Honest assumes
+    ``honest_turns_per_hour`` HONEST_PROFILE turns (complexity above
+    the auto cap, so never counted as trivial). All assumptions are
+    echoed in the result; change the arguments to re-run the proof.
+    """
+    lvl = max(1, int(level))
+    bot_before = _sim_delta(BOT_PROFILE, lvl)
+    bot_after = bot_before * float(FARMING_GAIN_FACTOR) if bot_before > 0 else bot_before
+    honest_delta = _sim_delta(HONEST_PROFILE, lvl)
+    n_bot = max(0, int(bot_turns_per_hour))
+    n_honest = max(0, int(honest_turns_per_hour))
+    full_turns = min(n_bot, int(FARMING_TRIVIAL_COUNT))
+    throttled_turns = max(0, n_bot - full_turns)
+    bot_xp_per_hour = full_turns * bot_before + throttled_turns * bot_after
+    honest_xp_per_hour = n_honest * honest_delta
+    ratio = (bot_xp_per_hour / honest_xp_per_hour) if honest_xp_per_hour > 0 else None
+    target = _sim_target(lvl)
+    return {
+        "level": lvl,
+        "energy_target_next_level": target,
+        "bot_profile": dict(BOT_PROFILE),
+        "honest_profile": dict(HONEST_PROFILE),
+        "bot_turns_per_hour_assumed": n_bot,
+        "honest_turns_per_hour_assumed": n_honest,
+        "farming_window_seconds": float(FARMING_WINDOW_SECONDS),
+        "farming_trivial_count": int(FARMING_TRIVIAL_COUNT),
+        "farming_gain_factor": float(FARMING_GAIN_FACTOR),
+        "bot_per_turn_before_guard": bot_before,
+        "bot_per_turn_after_guard": bot_after,
+        "bot_full_rate_turns_per_hour": full_turns,
+        "bot_throttled_turns_per_hour": throttled_turns,
+        "bot_xp_per_hour": bot_xp_per_hour,
+        "honest_per_turn": honest_delta,
+        "honest_xp_per_hour": honest_xp_per_hour,
+        "bot_over_honest_ratio": ratio,
+        "bot_profitable": (ratio > 1.0) if ratio is not None else False,
+        "bot_turns_to_energy_target_full_rate": (
+            simulate_turns_to_promotion(0.0, lvl, per_turn_delta=bot_before)[
+                "turns_to_energy_target"
+            ]
+        ),
+        "bot_turns_to_energy_target_guarded_rate": (
+            simulate_turns_to_promotion(0.0, lvl, per_turn_delta=bot_after)[
+                "turns_to_energy_target"
+            ]
+        ),
+        "honest_turns_to_energy_target": (
+            simulate_turns_to_promotion(0.0, lvl, per_turn_delta=honest_delta)[
+                "turns_to_energy_target"
+            ]
+        ),
+        "note": (
+            "energy-only XP/hour under stated assumptions; HCI gate "
+            "not simulated, so turns-to-target are lower bounds"
+        ),
     }

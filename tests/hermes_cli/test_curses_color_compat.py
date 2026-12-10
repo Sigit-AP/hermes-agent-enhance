@@ -9,6 +9,10 @@ black" / dim gray) which does not exist on 8-color terminals.  The fix
 clamps with ``min(8, curses.COLORS - 1)``.
 """
 
+import pytest
+
+pytest.importorskip("_curses")
+
 import curses
 import re
 from pathlib import Path

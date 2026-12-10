@@ -525,36 +525,35 @@ def _run_review_in_thread(
                     pass
 
         # Production writer for the PoU ledger (best-effort, isolated DB).
-        # Derives conservative auto-metrics from real review signals only,
-        # then links an episodic turn summary to the recorded ledger row.
+        # Derives conservative auto-metrics from real review signals only.
+        # SYNC-2: episode summary is threaded into the ledger write itself
+        # (same-txn SAVEPOINT insert in record_turn, explicit db_path from
+        # the ledger object) instead of a separate record_episode(None, ...)
+        # call on its own connection -- zero-orphan by construction.
         try:
             from agent.tier3_cognitive_core import (
-                _turn_tool_stats,
+                get_tier3_ledger,
                 record_session_review_outcome,
             )
-            _pou_res = record_session_review_outcome(
+
+            _ledger_db_path = get_tier3_ledger().db_path
+            _episode_summary = None
+            try:
+                from agent.pou_episodic import summarize_turn
+
+                _episode_summary = summarize_turn(
+                    messages_snapshot,
+                    "; ".join(dict.fromkeys(actions)) if actions else "",
+                )
+            except Exception as _ep_exc:
+                logger.debug("Episodic summary skipped: %s", _ep_exc)
+            record_session_review_outcome(
                 getattr(agent, "session_id", "") or "default",
                 messages_snapshot,
                 actions,
+                db_path=_ledger_db_path,
+                episode_summary=_episode_summary,
             )
-            try:
-                from agent.pou_episodic import record_episode
-
-                _ok, _total = _turn_tool_stats(messages_snapshot)
-                _row_id = (_pou_res or {}).get("row_id")
-                if _row_id:
-                    record_episode(
-                        None,
-                        ledger_id=int(_row_id),
-                        session_key=getattr(agent, "session_id", "") or "default",
-                        messages=messages_snapshot,
-                        final_response="; ".join(dict.fromkeys(actions)) if actions else "",
-                        tools_ok=_ok,
-                        tools_total=_total,
-                        completed=True,
-                    )
-            except Exception as _ep_exc:
-                logger.debug("Episodic hook skipped: %s", _ep_exc)
         except Exception as _pou_exc:
             logger.debug("PoU ledger hook skipped: %s", _pou_exc)
 

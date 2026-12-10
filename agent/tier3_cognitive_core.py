@@ -29,7 +29,7 @@ logger = logging.getLogger("hermes.tier3_core")
 #
 # Design note (audit fix): the upstream approval engine already owns a
 # battle-tested unconditional blocklist (tools/approval.py:
-# HARDLINE_PATTERNS — rm of root/system dirs, mkfs, dd/redirection to raw
+# HARDLINE_PATTERNS -- rm of root/system dirs, mkfs, dd/redirection to raw
 # devices, fork bomb, kill -1, shutdown/reboot/init/systemctl/telinit with
 # command-position anchoring and sudo-wrapper handling). Duplicating that
 # regex here previously created a weaker shadow list (it missed `reboot`,
@@ -80,9 +80,9 @@ class PoUInteractionMetrics:
     fatal_dissonance: bool = False
 
 
-# Energy scale: maps per-turn quality (≈0–4.5) into ledger points so the
-# documented difficulty curve T(L) is reachable within hundreds — not
-# thousands — of strong turns. Without this, T(2) ≈ 22000 would require
+# Energy scale: maps per-turn quality (~0-4.5) into ledger points so the
+# documented difficulty curve T(L) is reachable within hundreds -- not
+# thousands -- of strong turns. Without this, T(2) ~ 22000 would require
 # ~5000 perfect turns and leveling would be impossible in practice.
 ENERGY_SCALE = 100.0
 POU_HISTORY_WINDOW = 20
@@ -181,7 +181,7 @@ def _migrate_ledger_why(conn: sqlite3.Connection) -> None:
 def _ensure_fts(conn: sqlite3.Connection) -> None:
     """Create FTS5 index over the memory substrate with content sync triggers.
 
-    Falls back silently when SQLite lacks FTS5 (e.g. minimal builds) — the
+    Falls back silently when SQLite lacks FTS5 (e.g. minimal builds) -- the
     query path then uses the ranked-substring fallback.
     """
     try:
@@ -264,7 +264,7 @@ class CognitivePoULedger:
         """Mean comprehension/assimilation/satisfaction over the recent window.
 
         The documented HCI gate requires sustained consistency, so it must be
-        computed from history — not from the single current turn.
+        computed from history -- not from the single current turn.
         """
         cur.execute(
             "SELECT comprehension, soul_assimilation, satisfaction FROM pou_ledger "
@@ -284,12 +284,29 @@ class CognitivePoULedger:
         metrics: PoUInteractionMetrics,
         *,
         cause: str = "",
+        episode_summary: Optional[Any] = None,
+        episode_tools_ok: int = 0,
+        episode_tools_total: int = 0,
+        episode_completed: bool = True,
     ) -> Dict[str, Any]:
         """Record turn metrics, update energy, compute leveling and persist.
 
         `cause` is a deterministic WHY-template string (never LLM-generated)
         explaining what triggered this exact delta. Stored verbatim so
         `hermes why` can trace every level change to its evidence.
+
+        SYNC-2 (same-txn episodic): when `episode_summary` is provided, the
+        episode row is INSERTed into `turn_episodes` (same table/columns as
+        `pou_episodic.record_episode`) on THIS connection, before commit, so
+        an episode can never exist without its ledger row (zero-orphan).
+        Design decision: the episode INSERT runs under a SAVEPOINT. On
+        success the savepoint is RELEASEd; on ANY failure (bad type,
+        constraint, I/O) the code ROLLBACKs TO the savepoint and continues,
+        so the ledger row still commits and only the episode is dropped
+        (logged). This is safer for production than failing the whole
+        transaction: episodic memory is auxiliary evidence, while the
+        ledger row is the primary PoU record. The result dict reports
+        `episode_recorded` (bool) so callers can tell which case happened.
         """
         now = time.time()
         with _connect(self.db_path) as conn:
@@ -318,12 +335,14 @@ class CognitivePoULedger:
             energy_delta = self.calculate_energy_delta(metrics, prev_level)
 
             # LVL-2: anti-farming throttle on trivial-turn bursts (gains only).
+            farming_throttled = False
             if energy_delta > 0:
                 trivial_recent = cur.execute(
                     "SELECT COUNT(*) FROM pou_ledger WHERE timestamp > ? AND complexity <= ?",
                     (now - FARMING_WINDOW_SECONDS, AUTO_TURN_MAX_COMPLEXITY),
                 ).fetchone()[0]
                 if trivial_recent >= FARMING_TRIVIAL_COUNT:
+                    farming_throttled = True
                     energy_delta *= FARMING_GAIN_FACTOR
                     cause_parts.append(
                         f"farming-guard x{FARMING_GAIN_FACTOR} "
@@ -331,15 +350,22 @@ class CognitivePoULedger:
                     )
 
             # QUEST ENGINE: fold capped completion bonuses into this turn.
+            # A bonus landing on a farming-guarded turn gets the same
+            # xFARMING_GAIN_FACTOR as the turn gain (quest completion
+            # state already advanced inside _evaluate_quests; only the
+            # payout is throttled, matching the gains-only guard).
             try:
                 _expire_quests(cur, now)
                 _done, _bonus = _evaluate_quests(
                     cur, now, metrics, _substrate_max_id(cur)
                 )
                 if _bonus > 0:
+                    if farming_throttled:
+                        _bonus *= FARMING_GAIN_FACTOR
                     energy_delta += _bonus
                     for _t, _r in _done:
-                        cause_parts.append(f'quest done: "{_t}" +{_r:.0f}E')
+                        _shown = _r * FARMING_GAIN_FACTOR if farming_throttled else _r
+                        cause_parts.append(f'quest done: "{_t}" +{_shown:.0f}E')
             except Exception as _q_exc:
                 logger.debug("Quest evaluation skipped: %s", _q_exc)
 
@@ -381,6 +407,58 @@ class CognitivePoULedger:
                 cause, hci,
             ))
             ledger_row_id = cur.lastrowid
+
+            # SYNC-2: same-txn episode insert (SAVEPOINT; see docstring).
+            episode_recorded = False
+            if episode_summary is not None:
+                try:
+                    from agent.pou_episodic import _ascii as _ep_ascii
+                    from agent.pou_episodic import _ensure as _ep_ensure
+
+                    _ep_ensure(conn)
+                    _summary = _ep_ascii(episode_summary)[:1000].strip()
+                    if not _summary:
+                        raise ValueError("empty episode summary")
+                    try:
+                        _ok = max(0, int(episode_tools_ok))
+                    except Exception:
+                        _ok = 0
+                    try:
+                        _total = max(0, int(episode_tools_total))
+                    except Exception:
+                        _total = 0
+                    cur.execute("SAVEPOINT pou_episode")
+                    try:
+                        cur.execute(
+                            "INSERT OR REPLACE INTO turn_episodes "
+                            "(ledger_id, session_key, timestamp, summary, "
+                            "tools_ok, tools_total, completed) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                ledger_row_id,
+                                _ep_ascii(session_key),
+                                now,
+                                _summary,
+                                _ok,
+                                _total,
+                                1 if episode_completed else 0,
+                            ),
+                        )
+                        cur.execute("RELEASE pou_episode")
+                        episode_recorded = True
+                    except Exception:
+                        cur.execute("ROLLBACK TO SAVEPOINT pou_episode")
+                        cur.execute("RELEASE pou_episode")
+                        raise
+                except Exception as _ep_exc:
+                    # Ledger survives; episode dropped, never orphaned.
+                    logger.debug(
+                        "Same-txn episode insert skipped (ledger row %s kept): %s",
+                        ledger_row_id,
+                        _ep_exc,
+                    )
+                    episode_recorded = False
+
             # Quest generation on schedule (same transaction, after insert so
             # the new turn counts toward the cadence).
             new_quests: List[str] = []
@@ -421,6 +499,8 @@ class CognitivePoULedger:
                 "turns_total": turns_total,
                 "new_quests": new_quests,
                 "row_id": row_id,
+                "episode_recorded": episode_recorded,
+                "episode_ledger_id": row_id if episode_recorded else None,
             }
 
 
@@ -451,7 +531,7 @@ def pou_status(db_path: Optional[Path] = None) -> Dict[str, Any]:
     target = CognitivePoULedger.difficulty_target(level + 1)
     idle_days = max(0.0, (time.time() - (last_ts or time.time())) / 86400.0)
     # Read-only projection: what the next record_turn would start from after
-    # lazy decay (no mutation here — the ledger only changes on record).
+    # lazy decay (no mutation here -- the ledger only changes on record).
     effective = energy * (0.5 ** (idle_days / INACTIVITY_HALVING_DAYS)) if idle_days >= 1.0 else energy
     gates = promotion_gates(energy, target, hci if hci is not None else 0.0, False, turns)
     return {"turns": turns, "level": level, "energy": energy,
@@ -460,6 +540,31 @@ def pou_status(db_path: Optional[Path] = None) -> Dict[str, Any]:
             "progress_pct": max(0.0, min(100.0, 100.0 * energy / target)),
             "hci": hci, "last_cause": cause or "unspecified",
             "idle_days": idle_days, "gates": gates}
+
+
+def _safe_float(value: Any, default: Optional[float] = None) -> Optional[float]:
+    """Coerce a DB value to float; bad/non-numeric values -> default.
+
+    Mirrors calibration_report's coercion style (float() guarded by
+    TypeError/ValueError) so a hand-tampered TEXT value in a REAL
+    column degrades display instead of crashing readers.
+    """
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_int(value: Any, default: Optional[int] = None) -> Optional[int]:
+    """Coerce a DB value to int (via float for '2.0'-style text)."""
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        pass
+    try:
+        return int(float(value))  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 def pou_why(limit: int = 10, db_path: Optional[Path] = None) -> List[str]:
@@ -484,28 +589,35 @@ def pou_why(limit: int = 10, db_path: Optional[Path] = None) -> List[str]:
     lines = []
     prev_level: Optional[int] = None
     for ts, delta, energy, level, cause, hci in reversed(rows):
-        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts or 0))
+        # Tamper-tolerant coercion (calibration-style): bad numerics
+        # become 0.0 / 1 / "n/a" instead of crashing the readout.
+        ts_val = _safe_float(ts, 0.0) or 0.0
+        delta_val = _safe_float(delta, 0.0) or 0.0
+        energy_val = _safe_float(energy, 0.0) or 0.0
+        level_val = _safe_int(level, 1)
+        hci_val = _safe_float(hci, None)
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts_val))
         # ASCII-only: non-ASCII crashes Windows cp1252 consoles.
-        hci_txt = f"{hci:.3f}" if hci is not None else "n/a"
+        hci_txt = f"{hci_val:.3f}" if hci_val is not None else "n/a"
         lines.append(
-            f"[{when}] L{level} dE{delta:+.1f} (E={energy:.1f}, HCI={hci_txt}) "
+            f"[{when}] L{level_val} dE{delta_val:+.1f} (E={energy_val:.1f}, HCI={hci_txt}) "
             f"- {cause or 'unspecified'}"
         )
-        if prev_level is not None and level != prev_level:
-            direction = "UP" if level > prev_level else "DOWN"
-            tgt = CognitivePoULedger.difficulty_target(level if direction == "UP" else prev_level)
+        if prev_level is not None and level_val != prev_level:
+            direction = "UP" if level_val > prev_level else "DOWN"
+            tgt = CognitivePoULedger.difficulty_target(level_val if direction == "UP" else prev_level)
             lines.append(
-                f"  >>> LEVEL {direction} {prev_level}->{level} "
-                f"(threshold math: E={energy:.1f} vs T={tgt:.1f}, HCI>={0.98})"
+                f"  >>> LEVEL {direction} {prev_level}->{level_val} "
+                f"(threshold math: E={energy_val:.1f} vs T={tgt:.1f}, HCI>={0.98})"
             )
-        prev_level = level
+        prev_level = level_val
     return list(reversed(lines))
 
 
 # =============================================================================
-# QUEST ENGINE — the leveling system gives missions to the agent (MC).
+# QUEST ENGINE -- the leveling system gives missions to the agent (MC).
 # Quests are born ONLY from real patterns in Tuan's prompts/tasks (a
-# frustration cluster, a precision run, a learning drought) — never busywork.
+# frustration cluster, a precision run, a learning drought) -- never busywork.
 # Bonuses are capped and one-time; penalties are never discounted.
 # Every completion lands in the cause line, so `hermes why` shows it.
 # =============================================================================
@@ -807,16 +919,65 @@ def import_cognitive_state(payload: Dict[str, Any], db_path: Optional[Path] = No
     return counts
 
 
-def pou_why_with_episodes(limit: int = 10, db_path: Optional[Path] = None) -> List[str]:
-    """WHY trail with linked episodic summaries (`hermes why --episodes`)."""
+class _WhyWithEpisodesLines(List[str]):
+    """Backward-compatible WHY lines carrying a `recall` list.
+
+    Historical callers iterate this as `List[str]`. SYNC-5 callers may also
+    use `result["recall"]` / `result.get("recall")` / `result.recall`.
+    """
+
+    def __init__(self, lines: List[str], recall: Optional[List[str]] = None):
+        super().__init__(lines)
+        self.recall: List[str] = list(recall or [])
+
+    def __getitem__(self, key):  # type: ignore[override]
+        if isinstance(key, str):
+            if key == "recall":
+                return self.recall
+            raise KeyError(key)
+        return super().__getitem__(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key == "recall":
+            return self.recall
+        return default
+
+
+def pou_why_with_episodes(
+    limit: int = 10,
+    db_path: Optional[Path] = None,
+    query: Optional[str] = None,
+) -> _WhyWithEpisodesLines:
+    """WHY trail with linked episodic summaries (`hermes why --episodes`).
+
+    SYNC-5: when `query` is given, also run `episodic_recall` and append a
+    `recall:` section (hits are also available as `result["recall"]`).
+    No query = previous behavior unchanged.
+    """
     lines = pou_why(limit=limit, db_path=db_path)
-    if not lines or lines == ["No PoU turns recorded yet."]:
-        return lines
     path = Path(db_path) if db_path is not None else _default_db_path()
+    recall_hits: List[str] = []
+    if query:
+        try:
+            from agent.pou_episodic import episodic_recall
+
+            recall_hits = list(episodic_recall(path, query, limit=5) or [])
+        except Exception:
+            recall_hits = []
+    if not lines or lines == ["No PoU turns recorded yet."]:
+        out0: List[str] = list(lines)
+        if recall_hits:
+            out0.append("recall:")
+            out0.extend(recall_hits)
+        return _WhyWithEpisodesLines(out0, recall_hits)
     try:
         from agent.pou_episodic import get_episode
     except Exception:
-        return lines
+        out1: List[str] = list(lines)
+        if recall_hits:
+            out1.append("recall:")
+            out1.extend(recall_hits)
+        return _WhyWithEpisodesLines(out1, recall_hits)
     out: List[str] = []
     with _connect(path) as conn:
         try:
@@ -826,7 +987,11 @@ def pou_why_with_episodes(limit: int = 10, db_path: Optional[Path] = None) -> Li
             ).fetchall()
             ids_desc = [r[0] for r in rows]
         except Exception:
-            return lines
+            out2: List[str] = list(lines)
+            if recall_hits:
+                out2.append("recall:")
+                out2.extend(recall_hits)
+            return _WhyWithEpisodesLines(out2, recall_hits)
     ids_asc = list(reversed(ids_desc))
     # pou_why lines are newest-first with possible transition markers; walk
     # episodes oldest-first aligned to data rows is complex, so instead append
@@ -843,14 +1008,17 @@ def pou_why_with_episodes(limit: int = 10, db_path: Optional[Path] = None) -> Li
     if eps:
         out.append("episodes:")
         out.extend(eps)
-    return out
+    if recall_hits:
+        out.append("recall:")
+        out.extend(recall_hits)
+    return _WhyWithEpisodesLines(out, recall_hits)
 
 
 def conduct_advice(level: int, hci: Optional[float]) -> Dict[str, str]:
     """Advisory autonomy posture derived from PoU standing (pure, no I/O).
 
-    LVL-5: maps level+HCI to how the agent should behave — junior confirms,
-    senior acts — like a human professional ladder. ADVISORY ONLY: it never
+    LVL-5: maps level+HCI to how the agent should behave -- junior confirms,
+    senior acts -- like a human professional ladder. ADVISORY ONLY: it never
     weakens safety gates; low standing can only add caution, never remove it.
     """
     lvl = max(1, int(level or 1))
@@ -874,7 +1042,7 @@ def conduct_advice(level: int, hci: Optional[float]) -> Dict[str, str]:
             "with evidence, flagging only genuine ambiguities."
         )
     if h < 0.80:
-        guidance += " Caution override: HCI below 0.80 — verify understanding first."
+        guidance += " Caution override: HCI below 0.80 -- verify understanding first."
         posture += "+cautious"
     return {"posture": posture, "guidance": guidance}
 
@@ -935,10 +1103,10 @@ class DynamicSoulMemorySubstrate:
         rows: List[Tuple[int, str, str, float]],
         tokens: List[str],
     ) -> List[Tuple[float, int, str]]:
-        """Rank candidates by IDF(token rarity) × importance × creation recency.
+        """Rank candidates by IDF(token rarity) x importance x creation recency.
 
         - IDF down-weights ubiquitous words (e.g. "tuan" in every memory) so
-          rare discriminative tokens decide — this fixed the measured MISS
+          rare discriminative tokens decide -- this fixed the measured MISS
           where FTS rank picked wrong memories sharing one common word.
         - Recency uses AUTOINCREMENT id order (higher = stored later) instead
           of last_recalled, avoiding a rich-get-richer recall feedback loop.
@@ -977,10 +1145,10 @@ class DynamicSoulMemorySubstrate:
         return scored
 
     def query_relevant_soul_memory(self, task_context: str, limit: int = 3) -> List[str]:
-        """Fetch JIT relevant memory: stem-expanded tokens → FTS5 → IDF rescoring.
+        """Fetch JIT relevant memory: stem-expanded tokens -> FTS5 -> IDF rescoring.
 
         Short numeric tokens (e.g. "5", "404", "v2") are kept regardless of
-        length — numbers are high-signal identifiers, and dropping them caused
+        length -- numbers are high-signal identifiers, and dropping them caused
         a measured 0.00 precision on numbered-procedure queries.
         """
         raw_tokens = [
@@ -1057,7 +1225,7 @@ class DynamicSoulMemorySubstrate:
         """Seed the substrate from SOUL.md, re-seeding when it changes.
 
         Writer side of the JIT loop: splits identity text by markdown headings
-        into bounded topic chunks. Tracks a content hash in substrate_meta —
+        into bounded topic chunks. Tracks a content hash in substrate_meta --
         when SOUL.md changes, only origin='soul-seed' rows are replaced while
         user-distilled learnings ('distilled') are never touched. Returns the
         number of chunks stored (0 when already in sync).
@@ -1178,14 +1346,14 @@ def compact_identity_pointer(chunk_count: int) -> str:
 AUTO_TURN_MAX_COMPLEXITY = 0.15
 
 # Anti-farming guard: a burst of trivial auto turns inside one hour gets its
-# gains throttled (never its penalties — accountability is never discounted).
+# gains throttled (never its penalties -- accountability is never discounted).
 FARMING_WINDOW_SECONDS = 3600.0
 FARMING_TRIVIAL_COUNT = 30
 FARMING_GAIN_FACTOR = 0.5
 
 # Inactivity decay: stored energy halves per full idle period (lazy, applied
 # on record, always disclosed in the cause line). Keeps levels earned, not
-# parked — without wiping history (rows are never deleted).
+# parked -- without wiping history (rows are never deleted).
 INACTIVITY_HALVING_DAYS = 30.0
 
 # Promotion requires a minimum evidence history so a single lucky turn can
@@ -1213,7 +1381,7 @@ def _turn_tool_stats(messages: List[Dict[str, Any]]) -> Tuple[int, int]:
     """Count (successful, total) tool calls since the last user message.
 
     Tool content is JSON with a "success" flag when structured, plain text
-    otherwise (counted as success — the turn cap bounds any inflation).
+    otherwise (counted as success -- the turn cap bounds any inflation).
     """
     start = 0
     for idx, msg in enumerate(messages or []):
@@ -1245,6 +1413,7 @@ def record_turn_event(
     is_review_fork: bool = False,
     db_path: Optional[Path] = None,
     final_response: Optional[str] = None,
+    episode_summary: Optional[Any] = None,
 ) -> Optional[Dict[str, Any]]:
     """Record one conservative per-turn PoU event (event-driven density).
 
@@ -1253,6 +1422,10 @@ def record_turn_event(
     is capped by AUTO_TURN_MAX_COMPLEXITY, so auto turns densify the ledger
     (~10-50x more events than review-gated recording) without inflating it.
     Skipped for interrupted turns and background-review forks.
+
+    SYNC-2: `episode_summary` (explicit caller value wins) is stored via
+    the same-txn SAVEPOINT path in `record_turn`. When omitted, a
+    deterministic `summarize_turn` summary is derived best-effort.
     """
     try:
         if interrupted or is_review_fork:
@@ -1289,7 +1462,23 @@ def record_turn_event(
             f"u={comprehension:.2f}(corr{_corr}/retry{_retry}/rep{_rep}/q{_qm:.2f}), "
             f"complexity capped at {AUTO_TURN_MAX_COMPLEXITY}"
         )
-        return get_tier3_ledger(db_path).record_turn(session_key or "default", metrics, cause=cause)
+        _episode_summary = episode_summary
+        if _episode_summary is None:
+            try:
+                from agent.pou_episodic import summarize_turn as _summarize_turn
+
+                _episode_summary = _summarize_turn(messages, final_response or "")
+            except Exception:
+                _episode_summary = None
+        return get_tier3_ledger(db_path).record_turn(
+            session_key or "default",
+            metrics,
+            cause=cause,
+            episode_summary=_episode_summary,
+            episode_tools_ok=success,
+            episode_tools_total=total,
+            episode_completed=bool(completed),
+        )
     except Exception as exc:
         logger.debug("PoU turn-event recording skipped: %s", exc)
         return None
@@ -1322,13 +1511,14 @@ def record_session_review_outcome(
     messages_snapshot: List[Dict[str, Any]],
     actions: List[str],
     db_path: Optional[Path] = None,
+    episode_summary: Optional[Any] = None,
 ) -> Optional[Dict[str, Any]]:
     """Record one conservative PoU turn from background-review signals.
 
     This is the production writer for the PoU ledger: frustration phrases in
     user messages become a low-satisfaction turn, a clean session with saved
     learnings becomes a modest positive turn. Complexity is capped low so
-    auto-derived turns can never inflate leveling — strong turns only come
+    auto-derived turns can never inflate leveling -- strong turns only come
     from explicit, verified achievements.
     """
     try:
@@ -1377,7 +1567,16 @@ def record_session_review_outcome(
                 master_satisfaction=0.1,
             )
             cause = "review: quiet session, no corrections, no new learnings"
-        return get_tier3_ledger(db_path).record_turn(session_key or "default", metrics, cause=cause)
+        _ep_ok, _ep_total = _turn_tool_stats(messages_snapshot)
+        return get_tier3_ledger(db_path).record_turn(
+            session_key or "default",
+            metrics,
+            cause=cause,
+            episode_summary=episode_summary,
+            episode_tools_ok=_ep_ok,
+            episode_tools_total=_ep_total,
+            episode_completed=True,
+        )
     except Exception as exc:
         logger.debug("PoU review-outcome recording skipped: %s", exc)
         return None
@@ -1396,10 +1595,10 @@ def _cached_substrate(db_path_str: str = "") -> DynamicSoulMemorySubstrate:
 
 
 def get_tier3_ledger(db_path: Optional[Path] = None) -> CognitivePoULedger:
-    """Lazy accessor — avoids import-time DB creation as a side effect."""
+    """Lazy accessor -- avoids import-time DB creation as a side effect."""
     return _cached_ledger(str(db_path) if db_path is not None else "")
 
 
 def get_tier3_memory_substrate(db_path: Optional[Path] = None) -> DynamicSoulMemorySubstrate:
-    """Lazy accessor — avoids import-time DB creation as a side effect."""
+    """Lazy accessor -- avoids import-time DB creation as a side effect."""
     return _cached_substrate(str(db_path) if db_path is not None else "")

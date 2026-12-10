@@ -17,11 +17,11 @@ episode) → CALIBRATE (read-only proposal, human approves).
 | Action | File Path | Description | Dependencies |
 |--------|-----------|-------------|--------------|
 | CREATE | agent/tier3_understanding.py | Pure U_k computer (correction/retry/q-vs-exec) | - |
-| CREATE | agent/tier3_conduct.py | Pure conduct gate (posture block + clarify-first) | - |
+| CREATE | agent/pou_conduct.py (+ agent/tier3_conduct.py shim) | Pure conduct gate: posture_for + should_clarify_first + conduct_posture_block + conduct_gate(level, hci, risk_class) dict; tier3_conduct is spec-name re-export shim | - |
 | CREATE | scripts/pou-calibrate.py | Read-only calibration recommender CLI | - |
 | CREATE | agent/tier3_episodes.py | Pure episode summarize/recall helpers | - |
 | MODIFY | agent/tier3_cognitive_core.py | Wire U_k + episodes txn + calibration_report reader | pure modules done first |
-| MODIFY | agent/system_prompt.py | Inject conduct block into VOLATILE tier | tier3_conduct.py |
+| MODIFY | agent/system_prompt.py | Inject conduct block into VOLATILE tier | pou_conduct.py (via tier3_conduct.py shim) |
 | MODIFY | agent/conversation_loop.py | Pass extended signals to record_turn_event | tier3_understanding.py |
 | MODIFY | agent/background_review.py | Append review signals to episode row | tier3_episodes.py |
 | MODIFY | hermes_cli/main.py | `hermes calibrate` + why --episodes display | core reader + script |
@@ -64,7 +64,7 @@ episode) → CALIBRATE (read-only proposal, human approves).
 | File | Action | Status | Worker | Unit Test | Timestamp |
 |------|--------|--------|--------|-----------|-----------|
 | agent/tier3_understanding.py | CREATE | pending | - | - | - |
-| agent/tier3_conduct.py | CREATE | pending | - | - | - |
+| agent/pou_conduct.py (+ agent/tier3_conduct.py shim) | CREATE | pending | - | - | - |
 | scripts/pou-calibrate.py | CREATE | pending | - | - | - |
 | agent/tier3_episodes.py | CREATE | pending | - | - | - |
 | agent/tier3_cognitive_core.py | MODIFY (serialized: S-C1.1→S-C2.1→S-C3.1) | pending | - | - | - |

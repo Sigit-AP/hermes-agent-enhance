@@ -9,6 +9,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from agent.pou_conduct import (
+    conduct_gate,
     conduct_posture_block,
     posture_for,
     should_clarify_first,
@@ -78,6 +79,50 @@ class TestPostureBlock(unittest.TestCase):
             self.assertNotIn("bypass", block)
             self.assertNotIn("skip approval", block)
             self.assertNotIn("ignore denial", block)
+
+
+class TestConductGate(unittest.TestCase):
+    def test_junior_clarifies_first(self):
+        gate = conduct_gate(1)
+        self.assertTrue(gate["clarify_first"])
+        self.assertEqual(gate["posture"], "junior")
+        self.assertTrue(conduct_gate(1, 0.99, 0.0)["clarify_first"])
+
+    def test_senior_low_risk_no_clarify(self):
+        gate = conduct_gate(3, 0.95, 0.2)
+        self.assertFalse(gate["clarify_first"])
+        self.assertEqual(gate["posture"], "senior")
+        self.assertFalse(conduct_gate(5, None, 0.69)["clarify_first"])
+
+    def test_risk_class_maps_to_complexity(self):
+        # risk_class float reuses should_clarify_first task_complexity.
+        self.assertTrue(conduct_gate(2, 0.95, 0.7)["clarify_first"])
+        self.assertFalse(conduct_gate(2, 0.95, 0.2)["clarify_first"])
+
+    def test_dict_keys(self):
+        gate = conduct_gate(2, 0.9, 0.3)
+        for key in ("posture", "clarify_first", "level", "hci", "risk_class"):
+            self.assertIn(key, gate)
+        self.assertEqual(gate["level"], 2)
+        self.assertEqual(gate["hci"], 0.9)
+        self.assertEqual(gate["risk_class"], 0.3)
+        self.assertIsInstance(gate["clarify_first"], bool)
+
+    def test_block_ascii(self):
+        for lvl, hci, risk in ((1, None, 0.0), (2, 0.5, 0.8), (3, 0.95, 0.1)):
+            gate = conduct_gate(lvl, hci, risk)
+            self.assertIn("block_text", gate)
+            gate["block_text"].encode("ascii")
+            self.assertLessEqual(len(gate["block_text"]), 600)
+
+    def test_tier3_shim_reexports(self):
+        import agent.tier3_conduct as shim
+
+        self.assertIs(shim.conduct_gate, conduct_gate)
+        self.assertIs(shim.posture_for, posture_for)
+        self.assertIs(shim.should_clarify_first, should_clarify_first)
+        self.assertIs(shim.conduct_posture_block, conduct_posture_block)
+        self.assertEqual(shim.conduct_gate(1)["clarify_first"], True)
 
 
 if __name__ == "__main__":

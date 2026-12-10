@@ -2156,7 +2156,9 @@ def cmd_why(args):
 
     limit = getattr(args, "limit", 10) or 10
     if getattr(args, "episodes", False):
-        lines = pou_why_with_episodes(limit=limit)
+        lines = pou_why_with_episodes(
+            limit=limit, query=getattr(args, "query", None)
+        )
     else:
         lines = pou_why(limit=limit)
     for line in lines:
@@ -2189,6 +2191,131 @@ def cmd_calibrate(args):
     print("Recommendations:")
     for rec in rep.get("recommendations", []):
         print(f"  - {rec}")
+
+
+def cmd_audit(args):
+    """Dump PoU audit trail (read-only machine-readable export)."""
+    import os
+    import sqlite3 as _sqlite3
+    from pathlib import Path as _Path
+
+    # Resolve db exactly like cmd_calibrate, plus explicit --db override.
+    db_arg = getattr(args, "db", None)
+    if db_arg:
+        db = _Path(db_arg)
+    else:
+        home = _Path(os.getenv("HERMES_HOME", _Path.home() / ".hermes"))
+        db = home / "cognitive_state.db"
+    try:
+        limit = int(getattr(args, "limit", 20) or 20)
+    except (TypeError, ValueError):
+        limit = 20
+    limit = max(1, min(200, limit))
+
+    def _reader_arg():
+        # Readers must not touch the default home DB for a missing file.
+        return db if db.exists() else (db if db_arg else None)
+
+    def _recent(conn, table, order_col):
+        exists = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+        if not exists:
+            return [], 0
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(%s)" % table).fetchall()]
+        if not cols:
+            return [], 0
+        total = int(conn.execute("SELECT COUNT(*) FROM %s" % table).fetchone()[0] or 0)
+        order = order_col if order_col in cols else ("id" if "id" in cols else "rowid")
+        rows = conn.execute(
+            "SELECT %s FROM %s ORDER BY %s DESC LIMIT ?"
+            % (", ".join(cols), table, order),
+            (limit,),
+        ).fetchall()
+        out = []
+        for row in rows:
+            rec = {}
+            for col, val in zip(cols, row):
+                if isinstance(val, bytes):
+                    val = val.decode("utf-8", errors="ignore")
+                rec[col] = val
+            out.append(rec)
+        return out, total
+
+    ledger_rows, ledger_turns = [], 0
+    quest_rows, episode_rows = [], []
+    if db.exists():
+        try:
+            uri = db.resolve().as_uri() + "?mode=ro"
+            conn = _sqlite3.connect(uri, uri=True, timeout=30.0)
+            try:
+                try:
+                    conn.execute("PRAGMA query_only = ON")
+                except Exception:
+                    pass
+                ledger_rows, ledger_turns = _recent(conn, "pou_ledger", "id")
+                quest_rows, _quest_total = _recent(conn, "quests", "id")
+                episode_rows, _ep_total = _recent(
+                    conn, "turn_episodes", "ledger_id"
+                )
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        except Exception:
+            ledger_rows, ledger_turns = [], 0
+            quest_rows, episode_rows = [], []
+
+    constants = {}
+    try:
+        from agent.pou_calibration import _constants_dict
+
+        constants = dict(_constants_dict())
+    except Exception:
+        try:
+            from agent.pou_calibration import calibration_report
+
+            rep = calibration_report(db if db.exists() else None)
+            constants = dict(rep.get("constants") or {})
+        except Exception:
+            constants = {}
+
+    try:
+        from agent.pou_mastery import mastery_report
+
+        mastery = mastery_report(_reader_arg())
+    except Exception:
+        mastery = {}
+    try:
+        from agent.pou_ops import ops_check
+
+        ops = ops_check(_reader_arg())
+    except Exception:
+        ops = {}
+
+    payload = {
+        "db": str(db),
+        "ledger": {"turns": ledger_turns, "rows": ledger_rows},
+        "quests": quest_rows,
+        "episodes": episode_rows,
+        "gates": {"constants": constants},
+        "mastery": mastery,
+        "ops": ops,
+    }
+    if getattr(args, "json", False):
+        import json as _json
+
+        print(_json.dumps(payload, ensure_ascii=True, indent=2, default=str))
+        return
+    print(f"DB             : {db}")
+    print(f"Ledger turns   : {payload['ledger']['turns']} (showing {len(ledger_rows)})")
+    print(f"Quests shown   : {len(quest_rows)}")
+    print(f"Episodes shown : {len(episode_rows)}")
+    print(f"Mastery turns  : {(mastery or {}).get('turns', 0)}")
+    print(f"Ops alerts     : {(ops or {}).get('alerts', [])}")
+    print("Run `hermes audit --json` for the full machine-readable dump.")
 
 
 def cmd_quests(args):
@@ -12792,6 +12919,10 @@ Examples:
         "--episodes", action="store_true",
         help="Append linked episodic turn summaries under the trail",
     )
+    why_parser.add_argument(
+        "--query", metavar="TEXT", default=None,
+        help="With --episodes, also recall episodes matching TEXT (SYNC-5)",
+    )
     why_parser.set_defaults(func=cmd_why)
 
     # =========================================================================
@@ -12808,6 +12939,31 @@ Examples:
         help="Machine-readable JSON output",
     )
     calibrate_parser.set_defaults(func=cmd_calibrate)
+
+    # =========================================================================
+    # audit command (Tier-3 audit dump, read-only)
+    # =========================================================================
+    audit_parser = subparsers.add_parser(
+        "audit",
+        help="Dump the PoU audit trail as JSON (ledger, quests, episodes, gates)",
+        description="Read-only machine-readable dump of the local "
+        "Proof-of-Understanding ledger for third-party review: recent "
+        "ledger rows, quests, episodes, calibration constants, mastery "
+        "and ops snapshots. Never writes to the database.",
+    )
+    audit_parser.add_argument(
+        "--json", action="store_true",
+        help="Machine-readable JSON output",
+    )
+    audit_parser.add_argument(
+        "--db", metavar="PATH", default=None,
+        help="Path to cognitive_state.db (default: $HERMES_HOME/cognitive_state.db)",
+    )
+    audit_parser.add_argument(
+        "-n", "--limit", type=int, default=20,
+        help="Number of recent rows per section to show (1-200, default: 20)",
+    )
+    audit_parser.set_defaults(func=cmd_audit)
 
     # =========================================================================
     # quests command (Tier-3 quest engine readout, read-only)

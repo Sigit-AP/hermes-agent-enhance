@@ -18,9 +18,19 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from agent.pou_calibration import calibration_report
+from agent.pou_calibration import (
+    BOT_PROFILE,
+    HONEST_PROFILE,
+    calibration_report,
+    farming_profitability,
+    simulate_turns_to_promotion,
+)
 from agent.tier3_cognitive_core import (
+    AUTO_TURN_MAX_COMPLEXITY,
     ENERGY_SCALE,
+    FARMING_GAIN_FACTOR,
+    FARMING_TRIVIAL_COUNT,
+    MIN_TURNS_FOR_PROMOTION,
     CognitivePoULedger,
     PoUInteractionMetrics,
 )
@@ -213,6 +223,102 @@ class TestPouCalibration(unittest.TestCase):
         self.assertEqual(ENERGY_SCALE, 100.0)  # never mutated
         rep = calibration_report(db)
         self.assertIn("ENERGY_SCALE=100.0", rep["recommendations"][-1])
+
+
+class TestPouCalibrationSimulation(unittest.TestCase):
+    """D2 lab helpers: energy-gate simulation + farming profitability."""
+
+    def test_simulate_honest_turns_exact(self):
+        import math
+
+        sim = simulate_turns_to_promotion(0.0, 1)
+        target = CognitivePoULedger.difficulty_target(2)
+        expected_delta = CognitivePoULedger.calculate_energy_delta(_good(), 1)
+        self.assertAlmostEqual(sim["per_turn_delta"], expected_delta, places=9)
+        self.assertAlmostEqual(sim["energy_target_next_level"], target, places=9)
+        self.assertEqual(
+            sim["turns_to_energy_target"], math.ceil(target / expected_delta)
+        )
+        self.assertTrue(sim["reachable_within_max_turns"])
+        self.assertTrue(sim["energy_gate_only"])
+        self.assertEqual(
+            sim["turns_lower_bound_with_history_gate"],
+            max(sim["turns_to_energy_target"], MIN_TURNS_FOR_PROMOTION),
+        )
+        # Honest fixture is the _good() profile from this test module.
+        self.assertEqual(sim["profile"]["task_complexity"], 0.8)
+
+    def test_simulate_explicit_delta_and_partial_energy(self):
+        sim = simulate_turns_to_promotion(1000.0, 1, per_turn_delta=100.0)
+        target = CognitivePoULedger.difficulty_target(2)
+        import math
+
+        self.assertEqual(
+            sim["turns_to_energy_target"],
+            math.ceil((target - 1000.0) / 100.0),
+        )
+
+    def test_simulate_nonpositive_delta_unreachable(self):
+        sim = simulate_turns_to_promotion(0.0, 1, per_turn_delta=0.0)
+        self.assertIsNone(sim["turns_to_energy_target"])
+        self.assertFalse(sim["reachable_within_max_turns"])
+        self.assertIsNone(sim["turns_lower_bound_with_history_gate"])
+
+    def test_simulate_already_at_target_zero_turns(self):
+        target = CognitivePoULedger.difficulty_target(2)
+        sim = simulate_turns_to_promotion(target, 1, per_turn_delta=10.0)
+        self.assertEqual(sim["turns_to_energy_target"], 0)
+        self.assertEqual(sim["energy_remaining"], 0.0)
+
+    def test_farming_bot_unprofitable_under_defaults(self):
+        farm = farming_profitability()
+        # Bot profile is the capped neutral auto-turn profile.
+        self.assertEqual(
+            BOT_PROFILE["task_complexity"], float(AUTO_TURN_MAX_COMPLEXITY)
+        )
+        self.assertAlmostEqual(
+            farm["bot_per_turn_after_guard"],
+            farm["bot_per_turn_before_guard"] * float(FARMING_GAIN_FACTOR),
+            places=9,
+        )
+        self.assertEqual(
+            farm["bot_full_rate_turns_per_hour"], int(FARMING_TRIVIAL_COUNT)
+        )
+        self.assertEqual(farm["bot_throttled_turns_per_hour"], 60 - int(FARMING_TRIVIAL_COUNT))
+        expected_bot_xp = (
+            farm["bot_full_rate_turns_per_hour"] * farm["bot_per_turn_before_guard"]
+            + farm["bot_throttled_turns_per_hour"] * farm["bot_per_turn_after_guard"]
+        )
+        self.assertAlmostEqual(farm["bot_xp_per_hour"], expected_bot_xp, places=9)
+        self.assertAlmostEqual(
+            farm["honest_xp_per_hour"], 20 * farm["honest_per_turn"], places=9
+        )
+        # The D2 claim: optimal trivial-turn bot earns < honest path.
+        self.assertLess(farm["bot_over_honest_ratio"], 1.0)
+        self.assertLess(farm["bot_over_honest_ratio"], 0.10)
+        self.assertFalse(farm["bot_profitable"])
+        self.assertGreater(
+            farm["bot_turns_to_energy_target_guarded_rate"],
+            farm["honest_turns_to_energy_target"],
+        )
+        self.assertEqual(ENERGY_SCALE, 100.0)  # constants never mutated
+
+    def test_farming_no_throttle_under_count(self):
+        farm = farming_profitability(bot_turns_per_hour=10, honest_turns_per_hour=20)
+        self.assertEqual(farm["bot_throttled_turns_per_hour"], 0)
+        self.assertAlmostEqual(
+            farm["bot_xp_per_hour"], 10 * farm["bot_per_turn_before_guard"], places=9
+        )
+
+    def test_helpers_ascii_and_pure(self):
+        sim = simulate_turns_to_promotion(0.0, 2)
+        farm = farming_profitability()
+        self.assertTrue(sim["note"].encode("ascii"))
+        self.assertTrue(farm["note"].encode("ascii"))
+        # Pure: repeated calls agree, profiles are copies not aliases.
+        self.assertEqual(sim["per_turn_delta"], simulate_turns_to_promotion(0.0, 2)["per_turn_delta"])
+        farm["honest_profile"]["task_complexity"] = -1.0
+        self.assertEqual(HONEST_PROFILE["task_complexity"], 0.8)
 
 
 if __name__ == "__main__":

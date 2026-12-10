@@ -180,6 +180,31 @@ _MCP_MESSAGE_HANDLER_SUPPORTED = False
 # Streamable HTTP was introduced by 2025-03-26, so this remains valid for the
 # HTTP transport path even on older-but-supported SDK versions.
 LATEST_PROTOCOL_VERSION = "2025-03-26"
+
+
+class _SamplingTypeFallback:
+    """Stand-in for MCP sampling types when ``mcp.types`` is unavailable.
+
+    Accepts arbitrary kwargs so construction/``isinstance`` in the
+    ``_build_*_result`` helpers (and tests importing these names from
+    this module) never raise NameError/TypeError when the SDK type is
+    absent (e.g. old SDK, or Windows env missing ``pywintypes``).
+    Sampling stays disabled via ``_MCP_SAMPLING_TYPES=False``; real SDK
+    types overwrite these bindings on successful import below.
+    """
+
+    def __init__(self, **kwargs):
+        self.__dict__.update(kwargs)
+
+
+CreateMessageResult = _SamplingTypeFallback
+CreateMessageResultWithTools = _SamplingTypeFallback
+ErrorData = _SamplingTypeFallback
+SamplingCapability = _SamplingTypeFallback
+SamplingToolsCapability = _SamplingTypeFallback
+TextContent = _SamplingTypeFallback
+ToolUseContent = _SamplingTypeFallback
+
 try:
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client

@@ -108,7 +108,7 @@ def question_match_score(user_texts: List[str], final_response: Optional[str] = 
 
     Deterministic keyword overlap: question keywords (len>4 tokens from texts
     containing '?' or wh-words) vs response text. Returns 1.0 when no question
-    was asked OR when final_response is None (unknown — never punish what was
+    was asked OR when final_response is None (unknown - never punish what was
     not observed). An explicitly empty response to a question scores 0.0.
     """
     questions = [t for t in (user_texts or []) if isinstance(t, str) and ("?" in t or _WH_RE.search(t))]

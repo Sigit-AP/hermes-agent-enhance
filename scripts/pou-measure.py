@@ -71,6 +71,18 @@ def measure_identity(home: pathlib.Path) -> dict:
     }
 
 
+def measure_ops_mastery(home: pathlib.Path) -> dict:
+    """D8 ops SLO + D9 mastery sections (read-only, additive keys)."""
+    from agent.pou_mastery import mastery_report
+    from agent.pou_ops import ops_check
+
+    db_path = home / "cognitive_state.db"
+    return {
+        "ops": ops_check(db_path),
+        "mastery": mastery_report(db_path),
+    }
+
+
 def measure_ledger(home: pathlib.Path) -> dict:
     from agent.tier3_cognitive_core import pou_status, pou_why
 
@@ -107,6 +119,12 @@ def main() -> int:
         "identity": measure_identity(home),
         "ledger": measure_ledger(home),
     }
+    # Additive D8/D9 sections: existing keys above are unchanged.
+    try:
+        report.update(measure_ops_mastery(home))
+    except Exception as exc:  # never break the legacy report
+        report["ops"] = {"alerts": ["ops/mastery unavailable: %s" % exc]}
+        report["mastery"] = {"turns": 0}
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
@@ -121,6 +139,16 @@ def main() -> int:
         print(f"Last cause  : {led['last_cause']}")
         for line in led["recent_why"]:
             print(f"  {line}")
+        ops, mas = report.get("ops", {}), report.get("mastery", {})
+        if ops:
+            print(f"Ops       : write_rate={ops.get('write_success_rate')} "
+                  f"db={ops.get('db_size_bytes')}B silence={ops.get('ledger_silence_days')}d "
+                  f"alerts={ops.get('alerts')}")
+        if mas:
+            print(f"Mastery   : turns={mas.get('turns')} "
+                  f"corr/turn={mas.get('corrections_per_turn')} "
+                  f"tool_err/turn={mas.get('tool_errors_per_turn')} "
+                  f"hci={mas.get('hci_mean')} episodes={mas.get('episodes')}")
     return 0
 
 

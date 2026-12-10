@@ -136,7 +136,17 @@ def record_episode(
     tools_total: int,
     completed: bool,
 ) -> Optional[int]:
-    """Persist one episode row keyed by ledger_id. Returns ledger_id or None."""
+    """Persist one episode row keyed by ledger_id. Returns ledger_id or None.
+
+    Standalone API (own connection): kept for tests and callers that
+    already hold a ledger row id. Preferred production path is SYNC-2
+    same-txn: pass `episode_summary=` to
+    `CognitivePoULedger.record_turn` (or `record_turn_event` /
+    `record_session_review_outcome`), which inserts this row inside the
+    ledger transaction under a SAVEPOINT -- zero-orphan by construction.
+    Callers of this standalone API must pass a real db_path (None
+    resolves to the default home DB via `_resolve_db`, never file "None").
+    """
     try:
         lid = int(ledger_id)
     except Exception:

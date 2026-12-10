@@ -2,8 +2,11 @@
 
 import sys
 
-import acp
 import pytest
+
+pytest.importorskip("acp")
+
+import acp
 
 from acp_adapter import entry
 
